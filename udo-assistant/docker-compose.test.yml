@@ -1,0 +1,223 @@
+# Docker Compose configuration for testing environment
+version: '3.8'
+
+services:
+  # Test Database Services
+  cosmos-emulator:
+    image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:latest
+    container_name: udo-test-cosmos
+    ports:
+      - "8081:8081"
+      - "10251:10251"
+      - "10252:10252"
+      - "10253:10253"
+      - "10254:10254"
+    environment:
+      - AZURE_COSMOS_EMULATOR_PARTITION_COUNT=3
+      - AZURE_COSMOS_EMULATOR_ENABLE_DATA_PERSISTENCE=false
+      - AZURE_COSMOS_EMULATOR_IP_ADDRESS_OVERRIDE=127.0.0.1
+    volumes:
+      - cosmos-data:/tmp/cosmos
+    healthcheck:
+      test: ["CMD", "curl", "-k", "https://localhost:8081/_explorer/emulator.pem"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  redis:
+    image: redis:7-alpine
+    container_name: udo-test-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Mock Azure Services
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite
+    container_name: udo-test-azurite
+    ports:
+      - "10000:10000"  # Blob service
+      - "10001:10001"  # Queue service
+      - "10002:10002"  # Table service
+    volumes:
+      - azurite-data:/data
+    command: "azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0 --location /data --debug /data/debug.log"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "10000"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Test Application
+  app-test:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    container_name: udo-test-app
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=test
+      - PORT=3001
+      - AZURE_COSMOS_CONNECTION_STRING=AccountEndpoint=https://cosmos-emulator:8081/;AccountKey=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==;
+      - AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;QueueEndpoint=http://azurite:10001/devstoreaccount1;TableEndpoint=http://azurite:10002/devstoreaccount1;
+      - REDIS_URL=redis://redis:6379
+      - AZURE_SEARCH_ENDPOINT=https://test-search.search.windows.net
+      - AZURE_SEARCH_API_KEY=test-search-key
+      - OPENAI_API_KEY=test-openai-key
+    volumes:
+      - .:/app
+      - /app/node_modules
+    depends_on:
+      cosmos-emulator:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # Test Runners
+  unit-tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    container_name: udo-unit-tests
+    environment:
+      - NODE_ENV=test
+      - CI=true
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - test-coverage:/app/coverage
+    command: npm run test:unit
+    profiles:
+      - testing
+
+  integration-tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    container_name: udo-integration-tests
+    environment:
+      - NODE_ENV=test
+      - CI=true
+      - AZURE_COSMOS_CONNECTION_STRING=AccountEndpoint=https://cosmos-emulator:8081/;AccountKey=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==;
+      - AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
+      - REDIS_URL=redis://redis:6379
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - test-coverage:/app/coverage
+    depends_on:
+      cosmos-emulator:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+    command: npm run test:integration
+    profiles:
+      - testing
+
+  e2e-tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.cypress
+    container_name: udo-e2e-tests
+    environment:
+      - CYPRESS_baseUrl=http://app-test:3001
+      - NODE_ENV=test
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - e2e-results:/app/tests/frontend/e2e/screenshots
+      - e2e-results:/app/tests/frontend/e2e/videos
+    depends_on:
+      app-test:
+        condition: service_healthy
+    command: npm run test:e2e
+    profiles:
+      - testing
+
+  # Performance Testing
+  performance-tests:
+    image: artilleryio/artillery:latest
+    container_name: udo-performance-tests
+    volumes:
+      - ./tests/performance:/app/tests
+      - performance-results:/app/results
+    depends_on:
+      app-test:
+        condition: service_healthy
+    command: ["artillery", "run", "/app/tests/load-test.yml", "--output", "/app/results/performance-report.json"]
+    profiles:
+      - performance
+
+  # Security Testing
+  security-tests:
+    image: owasp/zap2docker-stable
+    container_name: udo-security-tests
+    volumes:
+      - ./tests/security:/zap/wrk
+      - security-results:/zap/results
+    depends_on:
+      app-test:
+        condition: service_healthy
+    command: ["zap-baseline.py", "-t", "http://app-test:3001", "-r", "/zap/results/zap-report.html"]
+    profiles:
+      - security
+
+  # Test Database Setup
+  test-data-seeder:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    container_name: udo-test-seeder
+    environment:
+      - NODE_ENV=test
+      - AZURE_COSMOS_CONNECTION_STRING=AccountEndpoint=https://cosmos-emulator:8081/;AccountKey=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==;
+      - AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
+    volumes:
+      - .:/app
+      - /app/node_modules
+    depends_on:
+      cosmos-emulator:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+    command: node tests/shared/setup/seed-test-data.js
+    profiles:
+      - setup
+
+volumes:
+  cosmos-data:
+    driver: local
+  redis-data:
+    driver: local
+  azurite-data:
+    driver: local
+  test-coverage:
+    driver: local
+  e2e-results:
+    driver: local
+  performance-results:
+    driver: local
+  security-results:
+    driver: local
+
+networks:
+  default:
+    driver: bridge

@@ -1,0 +1,187 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: udo-backend
+  labels:
+    app: udo-backend
+    version: v1
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: udo-backend
+  template:
+    metadata:
+      labels:
+        app: udo-backend
+        version: v1
+    spec:
+      serviceAccountName: udo-backend
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      containers:
+      - name: udo-backend
+        image: your-registry/udo-backend:latest
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 3000
+          name: http
+        env:
+        - name: NODE_ENV
+          value: "production"
+        - name: PORT
+          value: "3000"
+        - name: HOST
+          value: "0.0.0.0"
+        - name: LOG_LEVEL
+          value: "info"
+        
+        # Azure Configuration from ConfigMap
+        - name: AZURE_COSMOS_ENDPOINT
+          valueFrom:
+            configMapKeyRef:
+              name: udo-config
+              key: azure.cosmos.endpoint
+        - name: AZURE_COSMOS_DATABASE_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: udo-config
+              key: azure.cosmos.database
+        - name: AZURE_BLOB_ACCOUNT_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: udo-config
+              key: azure.blob.account
+        - name: AZURE_BLOB_CONTAINER_NAME
+          valueFrom:
+            configMapKeyRef:
+              name: udo-config
+              key: azure.blob.container
+        - name: AZURE_AI_SEARCH_ENDPOINT
+          valueFrom:
+            configMapKeyRef:
+              name: udo-config
+              key: azure.search.endpoint
+        - name: AZURE_KEY_VAULT_URL
+          valueFrom:
+            configMapKeyRef:
+              name: udo-config
+              key: azure.keyvault.url
+        
+        # OpenAI Configuration from ConfigMap
+        - name: OPENAI_DEFAULT_MODEL
+          valueFrom:
+            configMapKeyRef:
+              name: udo-config
+              key: openai.model
+        - name: OPENAI_EMBEDDING_MODEL
+          valueFrom:
+            configMapKeyRef:
+              name: udo-config
+              key: openai.embedding.model
+        
+        # Secrets
+        - name: AZURE_COSMOS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: udo-secrets
+              key: azure-cosmos-key
+        - name: AZURE_AI_SEARCH_KEY
+          valueFrom:
+            secretKeyRef:
+              name: udo-secrets
+              key: azure-search-key
+        - name: OPENAI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: udo-secrets
+              key: openai-api-key
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: udo-secrets
+              key: jwt-secret
+        - name: JWT_REFRESH_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: udo-secrets
+              key: jwt-refresh-secret
+        
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "1"
+        
+        livenessProbe:
+          httpGet:
+            path: /api/health
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        readinessProbe:
+          httpGet:
+            path: /api/ready
+            port: 3000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+        
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: logs
+          mountPath: /app/logs
+      
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      - name: logs
+        emptyDir: {}
+      
+      terminationGracePeriodSeconds: 30
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: udo-backend-service
+  labels:
+    app: udo-backend
+spec:
+  type: ClusterIP
+  ports:
+  - port: 80
+    targetPort: 3000
+    protocol: TCP
+    name: http
+  selector:
+    app: udo-backend
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: udo-backend
+  labels:
+    app: udo-backend

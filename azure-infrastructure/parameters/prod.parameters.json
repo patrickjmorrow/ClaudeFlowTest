@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "workloadName": {
+      "value": "udo"
+    },
+    "environmentName": {
+      "value": "prod"
+    },
+    "location": {
+      "value": "East US 2"
+    },
+    "tags": {
+      "value": {
+        "project": "UDO Design Manual Assistant",
+        "environment": "production",
+        "cost-center": "IT-Operations",
+        "owner": "operations-team@example.com",
+        "created-by": "bicep-template",
+        "version": "1.0.0",
+        "backup": "enabled",
+        "monitoring": "enabled",
+        "security": "high"
+      }
+    },
+    "dbAdminUsername": {
+      "value": "udoadmin"
+    },
+    "dbAdminPassword": {
+      "reference": {
+        "keyVault": {
+          "id": "/subscriptions/{subscription-id}/resourceGroups/{resource-group}/providers/Microsoft.KeyVault/vaults/{key-vault-name}"
+        },
+        "secretName": "db-admin-password"
+      }
+    },
+    "openAiApiKey": {
+      "reference": {
+        "keyVault": {
+          "id": "/subscriptions/{subscription-id}/resourceGroups/{resource-group}/providers/Microsoft.KeyVault/vaults/{key-vault-name}"
+        },
+        "secretName": "openai-api-key"
+      }
+    },
+    "appServicePlanTier": {
+      "value": "P1v2"
+    },
+    "enablePrivateEndpoints": {
+      "value": true
+    }
+  }
+}

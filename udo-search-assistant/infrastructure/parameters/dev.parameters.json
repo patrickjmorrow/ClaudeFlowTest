@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "resourcePrefix": {
+      "value": "udo-dev"
+    },
+    "location": {
+      "value": "East US"
+    },
+    "environment": {
+      "value": "dev"
+    },
+    "appServicePlanSku": {
+      "value": "B1"
+    },
+    "cosmosDbThroughput": {
+      "value": 400
+    },
+    "openAiModelDeploymentName": {
+      "value": "gpt-4"
+    },
+    "enableApplicationGateway": {
+      "value": false
+    },
+    "tags": {
+      "value": {
+        "Environment": "dev",
+        "Project": "UDO-Search-Assistant",
+        "CreatedBy": "Bicep",
+        "Owner": "Development Team",
+        "CostCenter": "Engineering"
+      }
+    }
+  }
+}

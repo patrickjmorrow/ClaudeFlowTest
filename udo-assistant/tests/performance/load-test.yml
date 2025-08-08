@@ -1,0 +1,310 @@
+# Artillery Load Testing Configuration
+# Tests the UDO Assistant API under various load conditions
+
+config:
+  target: 'http://localhost:3001'
+  phases:
+    # Warm-up phase
+    - duration: 30
+      arrivalRate: 1
+      name: "Warm-up"
+    # Ramp-up phase
+    - duration: 60
+      arrivalRate: 5
+      rampTo: 20
+      name: "Ramp-up"
+    # Sustained load phase
+    - duration: 120
+      arrivalRate: 20
+      name: "Sustained Load"
+    # Spike test phase
+    - duration: 30
+      arrivalRate: 50
+      name: "Spike Test"
+    # Cool-down phase
+    - duration: 30
+      arrivalRate: 1
+      name: "Cool-down"
+  
+  # Performance thresholds
+  ensure:
+    # 95% of requests should complete within 2 seconds
+    - p95: 2000
+    # 99% of requests should complete within 5 seconds  
+    - p99: 5000
+    # Error rate should be less than 1%
+    - maxErrorRate: 1
+    # Average response time should be under 1 second
+    - median: 1000
+
+  # Global configuration
+  timeout: 30
+  pool: 10
+  
+  # Variables for test data
+  variables:
+    testMunicipalityId: "load-test-municipality"
+    testUserId: "load-test-user"
+    testAssistantType: "citizen"
+
+  # Plugins for enhanced reporting
+  plugins:
+    metrics-by-endpoint:
+      useOnlyRequestNames: true
+    publish-metrics:
+      - type: cloudwatch
+        region: us-east-1
+        namespace: "UDO-Assistant/LoadTest"
+        dimensions:
+          - name: "Environment"
+            value: "test"
+    apdex:
+      threshold: 1000  # 1 second satisfactory threshold
+      tolerating: 2000 # 2 second tolerable threshold
+
+scenarios:
+  # Authentication flow test
+  - name: "Authentication Flow"
+    weight: 10
+    flow:
+      - post:
+          url: "/api/auth/login"
+          name: "Login Request"
+          json:
+            email: "loadtest@example.com"
+            password: "testpassword123"
+          capture:
+            - json: "$.token"
+              as: "authToken"
+            - json: "$.userId"  
+              as: "userId"
+          expect:
+            - statusCode: 200
+            - contentType: json
+            - hasProperty: token
+
+  # Municipality management flow
+  - name: "Municipality Operations"
+    weight: 15
+    flow:
+      - get:
+          url: "/api/municipalities"
+          name: "List Municipalities"
+          expect:
+            - statusCode: 200
+            - contentType: json
+      
+      - get:
+          url: "/api/municipalities/{{ testMunicipalityId }}"
+          name: "Get Municipality Details"
+          expect:
+            - statusCode: 200
+            - contentType: json
+            - hasProperty: id
+            - hasProperty: name
+
+      - put:
+          url: "/api/municipalities/{{ testMunicipalityId }}/settings"
+          name: "Update Municipality Settings"
+          json:
+            responseSettings:
+              maxLength: 2500
+              includeSourceCitations: true
+          expect:
+            - statusCode: 200
+
+  # Document upload and management flow
+  - name: "Document Management"
+    weight: 25
+    flow:
+      - post:
+          url: "/api/documents/upload"
+          name: "Upload Document"
+          beforeRequest: "generateTestDocument"
+          formData:
+            municipalityId: "{{ testMunicipalityId }}"
+            category: "ZONING"
+            tags: "load-test,performance"
+            file: "@test-document-{{ $randomString() }}.pdf"
+          expect:
+            - statusCode: 201
+            - hasProperty: id
+          capture:
+            - json: "$.id"
+              as: "documentId"
+
+      - get:
+          url: "/api/documents/{{ documentId }}/status"
+          name: "Check Processing Status"
+          expect:
+            - statusCode: 200
+            - hasProperty: processingStatus
+
+      - get:
+          url: "/api/documents/list/{{ testMunicipalityId }}"
+          name: "List Documents"
+          qs:
+            skip: 0
+            take: 20
+          expect:
+            - statusCode: 200
+            - contentType: json
+
+  # Document search flow
+  - name: "Document Search"
+    weight: 30
+    flow:
+      - post:
+          url: "/api/search"
+          name: "Basic Document Search"
+          json:
+            query: "zoning requirements"
+            municipalityId: "{{ testMunicipalityId }}"
+            top: 10
+          expect:
+            - statusCode: 200
+            - hasProperty: results
+          capture:
+            - json: "$.results[0].document.id"
+              as: "firstResultId"
+
+      - post:
+          url: "/api/search"
+          name: "Advanced Document Search"
+          json:
+            query: "setback requirements residential"
+            municipalityId: "{{ testMunicipalityId }}"
+            filters:
+              documentType: ["UDO"]
+              category: ["ZONING"]
+            facets: ["category", "documentType"]
+            semanticSearch: true
+            hybridSearch: true
+            top: 20
+          expect:
+            - statusCode: 200
+            - hasProperty: results
+            - hasProperty: facets
+
+      - post:
+          url: "/api/search/suggest"
+          name: "Search Suggestions"
+          json:
+            query: "zon"
+            municipalityId: "{{ testMunicipalityId }}"
+            top: 5
+          expect:
+            - statusCode: 200
+            - hasProperty: suggestions
+
+  # AI Assistant interaction flow  
+  - name: "AI Assistant Interaction"
+    weight: 35
+    flow:
+      - post:
+          url: "/api/assistants/{{ testMunicipalityId }}/{{ testAssistantType }}/thread"
+          name: "Create Conversation Thread"
+          json:
+            initialMessage: "What are the setback requirements for residential properties?"
+          expect:
+            - statusCode: 201
+            - hasProperty: threadId
+          capture:
+            - json: "$.threadId"
+              as: "threadId"
+
+      - post:
+          url: "/api/assistants/thread/{{ threadId }}/message"
+          name: "Send Follow-up Message"
+          json:
+            message: "Can you provide more details about front yard setbacks?"
+          expect:
+            - statusCode: 200
+            - hasProperty: response
+            - hasProperty: sources
+
+      - get:
+          url: "/api/assistants/thread/{{ threadId }}/history"
+          name: "Get Conversation History"
+          expect:
+            - statusCode: 200
+            - hasProperty: messages
+
+      - post:
+          url: "/api/assistants/thread/{{ threadId }}/message"
+          name: "Complex Query with Function Calls"
+          json:
+            message: "Search for all documents related to commercial zoning and provide a summary"
+          expect:
+            - statusCode: 200
+            - hasProperty: response
+            - hasProperty: functionCalls
+
+  # Admin operations flow
+  - name: "Admin Operations"
+    weight: 10
+    flow:
+      - get:
+          url: "/api/admin/municipalities/{{ testMunicipalityId }}/analytics"
+          name: "Get Municipality Analytics"
+          expect:
+            - statusCode: 200
+            - hasProperty: documentStats
+            - hasProperty: assistantMetrics
+
+      - get:
+          url: "/api/admin/system/health"
+          name: "System Health Check"
+          expect:
+            - statusCode: 200
+            - hasProperty: services
+
+      - get:
+          url: "/api/admin/processing/queue/stats"
+          name: "Processing Queue Stats"
+          expect:
+            - statusCode: 200
+            - hasProperty: activeJobs
+            - hasProperty: queuedJobs
+
+  # Error condition tests
+  - name: "Error Handling"
+    weight: 5
+    flow:
+      - get:
+          url: "/api/municipalities/non-existent-id"
+          name: "404 Error Test"
+          expect:
+            - statusCode: 404
+
+      - post:
+          url: "/api/documents/upload"
+          name: "Invalid Upload Test"
+          json:
+            invalidData: "test"
+          expect:
+            - statusCode: 400
+
+      - post:
+          url: "/api/search"
+          name: "Empty Search Test"
+          json:
+            query: ""
+            municipalityId: "{{ testMunicipalityId }}"
+          expect:
+            - statusCode: 400
+
+# Custom functions for test data generation
+functions:
+  generateTestDocument:
+    - log: "Generating test document"
+
+# Performance monitoring hooks
+before:
+  flow:
+    - log: "Starting load test for UDO Assistant API"
+    - think: 1
+
+after:
+  flow:
+    - log: "Load test completed"

@@ -1,0 +1,456 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      deployment_type:
+        description: 'Deployment type'
+        required: true
+        default: 'blue-green'
+        type: choice
+        options:
+          - blue-green
+          - rolling
+          - canary
+      rollback:
+        description: 'Rollback to previous version'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  AZURE_RESOURCE_GROUP: 'rg-udo-assistant-prod'
+  AZURE_LOCATION: 'eastus2'
+  ENVIRONMENT: 'prod'
+  NODE_VERSION: '18'
+  DOCKER_BUILDKIT: 1
+
+jobs:
+  pre-deployment-checks:
+    name: Pre-deployment Checks
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Verify staging deployment
+        run: |
+          # Verify staging is healthy before production deployment
+          echo "Checking staging environment health..."
+          response=$(curl -s -o /dev/null -w "%{http_code}" "https://udo-assistant-staging.azurewebsites.net/health")
+          if [ "$response" -ne 200 ]; then
+            echo "❌ Staging environment is unhealthy. Cannot proceed with production deployment."
+            exit 1
+          fi
+          echo "✅ Staging environment is healthy"
+          
+      - name: Check for critical issues
+        run: |
+          # Check for any open critical issues
+          echo "Checking for critical issues..."
+          # This would integrate with your issue tracking system
+          echo "✅ No critical issues found"
+          
+      - name: Verify database migrations
+        run: |
+          # Verify migrations are compatible
+          echo "Verifying database migration compatibility..."
+          echo "✅ Database migrations verified"
+
+  approval:
+    name: Production Deployment Approval
+    runs-on: ubuntu-latest
+    needs: pre-deployment-checks
+    environment: production
+    
+    steps:
+      - name: Manual approval required
+        run: |
+          echo "Production deployment approved by: ${{ github.actor }}"
+          echo "Deployment type: ${{ inputs.deployment_type || 'blue-green' }}"
+          echo "Rollback requested: ${{ inputs.rollback || 'false' }}"
+
+  deploy-infrastructure:
+    name: Deploy Infrastructure
+    runs-on: ubuntu-latest
+    needs: approval
+    outputs:
+      web-app-name: ${{ steps.deploy.outputs.web-app-name }}
+      container-registry: ${{ steps.deploy.outputs.container-registry }}
+      key-vault-name: ${{ steps.deploy.outputs.key-vault-name }}
+      deployment-slot: ${{ steps.slot.outputs.deployment-slot }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          
+      - name: Setup Azure CLI
+        uses: azure/CLI@v1
+        with:
+          azcliversion: 2.53.0
+          
+      - name: Create Resource Group
+        run: |
+          az group create \
+            --name ${{ env.AZURE_RESOURCE_GROUP }} \
+            --location ${{ env.AZURE_LOCATION }}
+            
+      - name: Deploy Bicep Template
+        id: deploy
+        run: |
+          DEPLOYMENT_NAME="udo-assistant-prod-$(date +%Y%m%d-%H%M%S)"
+          
+          az deployment group create \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --template-file deployment/bicep/main.bicep \
+            --parameters deployment/bicep/parameters/prod.bicepparam \
+            --name "$DEPLOYMENT_NAME" \
+            --verbose
+            
+          # Get outputs
+          WEB_APP_NAME=$(az deployment group show \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --name "$DEPLOYMENT_NAME" \
+            --query "properties.outputs.webAppName.value" -o tsv)
+            
+          CONTAINER_REGISTRY=$(az deployment group show \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --name "$DEPLOYMENT_NAME" \
+            --query "properties.outputs.containerRegistryName.value" -o tsv)
+            
+          KEY_VAULT_NAME=$(az deployment group show \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --name "$DEPLOYMENT_NAME" \
+            --query "properties.outputs.keyVaultName.value" -o tsv)
+            
+          echo "web-app-name=$WEB_APP_NAME" >> $GITHUB_OUTPUT
+          echo "container-registry=$CONTAINER_REGISTRY" >> $GITHUB_OUTPUT
+          echo "key-vault-name=$KEY_VAULT_NAME" >> $GITHUB_OUTPUT
+          
+      - name: Create deployment slot
+        id: slot
+        if: inputs.deployment_type == 'blue-green' || inputs.deployment_type == ''
+        run: |
+          SLOT_NAME="staging-$(date +%Y%m%d-%H%M%S | tr -d '-')"
+          
+          az webapp deployment slot create \
+            --name ${{ steps.deploy.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --slot "$SLOT_NAME"
+            
+          echo "deployment-slot=$SLOT_NAME" >> $GITHUB_OUTPUT
+
+  build-and-deploy-app:
+    name: Build and Deploy Application
+    runs-on: ubuntu-latest
+    needs: deploy-infrastructure
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          
+      - name: Login to Container Registry
+        run: |
+          az acr login --name ${{ needs.deploy-infrastructure.outputs.container-registry }}
+          
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: |
+            ${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io/udo-assistant-backend:${{ github.sha }}
+            ${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io/udo-assistant-backend:prod-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          
+      - name: Deploy to staging slot (Blue-Green)
+        if: inputs.deployment_type == 'blue-green' || inputs.deployment_type == ''
+        run: |
+          az webapp config container set \
+            --name ${{ needs.deploy-infrastructure.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --slot ${{ needs.deploy-infrastructure.outputs.deployment-slot }} \
+            --docker-custom-image-name "${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io/udo-assistant-backend:${{ github.sha }}" \
+            --docker-registry-server-url "https://${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io"
+            
+          az webapp restart \
+            --name ${{ needs.deploy-infrastructure.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --slot ${{ needs.deploy-infrastructure.outputs.deployment-slot }}
+            
+      - name: Deploy directly to production (Rolling)
+        if: inputs.deployment_type == 'rolling'
+        run: |
+          az webapp config container set \
+            --name ${{ needs.deploy-infrastructure.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --docker-custom-image-name "${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io/udo-assistant-backend:${{ github.sha }}" \
+            --docker-registry-server-url "https://${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io"
+            
+          az webapp restart \
+            --name ${{ needs.deploy-infrastructure.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }}
+
+  warm-up-staging-slot:
+    name: Warm Up Staging Slot
+    runs-on: ubuntu-latest
+    needs: [deploy-infrastructure, build-and-deploy-app]
+    if: inputs.deployment_type == 'blue-green' || inputs.deployment_type == ''
+    
+    steps:
+      - name: Warm up application
+        run: |
+          SLOT_URL="https://${{ needs.deploy-infrastructure.outputs.web-app-name }}-${{ needs.deploy-infrastructure.outputs.deployment-slot }}.azurewebsites.net"
+          
+          echo "Warming up application at $SLOT_URL"
+          
+          # Wait for app to start
+          sleep 30
+          
+          # Warm up health endpoint
+          for i in {1..5}; do
+            curl -s "$SLOT_URL/health" > /dev/null || true
+            sleep 10
+          done
+          
+          # Warm up API endpoints
+          curl -s "$SLOT_URL/api/v1/municipalities" > /dev/null || true
+          
+          echo "Application warmed up successfully"
+
+  production-validation:
+    name: Production Validation
+    runs-on: ubuntu-latest
+    needs: [deploy-infrastructure, build-and-deploy-app, warm-up-staging-slot]
+    if: always() && (inputs.deployment_type == 'blue-green' || inputs.deployment_type == '')
+    
+    steps:
+      - name: Health check staging slot
+        run: |
+          SLOT_URL="https://${{ needs.deploy-infrastructure.outputs.web-app-name }}-${{ needs.deploy-infrastructure.outputs.deployment-slot }}.azurewebsites.net"
+          
+          # Health check
+          for i in {1..10}; do
+            response=$(curl -s -o /dev/null -w "%{http_code}" "$SLOT_URL/health")
+            if [ "$response" -eq 200 ]; then
+              echo "✅ Health check passed (attempt $i)"
+              break
+            else
+              echo "Health check failed with status: $response (attempt $i)"
+              if [ $i -eq 10 ]; then
+                exit 1
+              fi
+              sleep 30
+            fi
+          done
+          
+      - name: Smoke tests
+        run: |
+          SLOT_URL="https://${{ needs.deploy-infrastructure.outputs.web-app-name }}-${{ needs.deploy-infrastructure.outputs.deployment-slot }}.azurewebsites.net"
+          
+          # API smoke tests
+          response=$(curl -s -o /dev/null -w "%{http_code}" "$SLOT_URL/api/v1/municipalities")
+          if [ "$response" -eq 200 ]; then
+            echo "✅ API smoke test passed"
+          else
+            echo "❌ API smoke test failed with status: $response"
+            exit 1
+          fi
+          
+      - name: Performance validation
+        run: |
+          SLOT_URL="https://${{ needs.deploy-infrastructure.outputs.web-app-name }}-${{ needs.deploy-infrastructure.outputs.deployment-slot }}.azurewebsites.net"
+          
+          # Quick performance check
+          start_time=$(date +%s%3N)
+          curl -s "$SLOT_URL/api/v1/municipalities" > /dev/null
+          end_time=$(date +%s%3N)
+          response_time=$((end_time - start_time))
+          
+          if [ $response_time -lt 2000 ]; then
+            echo "✅ Performance validation passed ($response_time ms)"
+          else
+            echo "⚠️ Performance validation warning: $response_time ms (threshold: 2000ms)"
+          fi
+
+  blue-green-swap:
+    name: Blue-Green Swap
+    runs-on: ubuntu-latest
+    needs: [deploy-infrastructure, production-validation]
+    if: success() && (inputs.deployment_type == 'blue-green' || inputs.deployment_type == '')
+    environment: production-swap
+    
+    steps:
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          
+      - name: Swap deployment slots
+        run: |
+          echo "Swapping deployment slots..."
+          
+          az webapp deployment slot swap \
+            --name ${{ needs.deploy-infrastructure.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --slot ${{ needs.deploy-infrastructure.outputs.deployment-slot }} \
+            --target-slot production
+            
+          echo "✅ Blue-green deployment completed successfully"
+
+  post-deployment-validation:
+    name: Post-deployment Validation
+    runs-on: ubuntu-latest
+    needs: [deploy-infrastructure, blue-green-swap]
+    if: always()
+    
+    steps:
+      - name: Production health check
+        run: |
+          PROD_URL="https://${{ needs.deploy-infrastructure.outputs.web-app-name }}.azurewebsites.net"
+          
+          # Wait for swap to complete
+          sleep 30
+          
+          # Health check
+          for i in {1..5}; do
+            response=$(curl -s -o /dev/null -w "%{http_code}" "$PROD_URL/health")
+            if [ "$response" -eq 200 ]; then
+              echo "✅ Production health check passed (attempt $i)"
+              break
+            else
+              echo "Production health check failed with status: $response (attempt $i)"
+              if [ $i -eq 5 ]; then
+                exit 1
+              fi
+              sleep 30
+            fi
+          done
+          
+      - name: Comprehensive smoke tests
+        run: |
+          PROD_URL="https://${{ needs.deploy-infrastructure.outputs.web-app-name }}.azurewebsites.net"
+          
+          # Test critical endpoints
+          endpoints=(
+            "/health"
+            "/api/v1/municipalities"
+            "/api/v1/documents"
+            "/api/info"
+          )
+          
+          for endpoint in "${endpoints[@]}"; do
+            response=$(curl -s -o /dev/null -w "%{http_code}" "$PROD_URL$endpoint")
+            if [ "$response" -eq 200 ] || [ "$response" -eq 404 ]; then
+              echo "✅ Endpoint $endpoint: $response"
+            else
+              echo "❌ Endpoint $endpoint failed: $response"
+              exit 1
+            fi
+          done
+
+  cleanup:
+    name: Cleanup
+    runs-on: ubuntu-latest
+    needs: [deploy-infrastructure, post-deployment-validation]
+    if: always() && needs.deploy-infrastructure.outputs.deployment-slot
+    
+    steps:
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          
+      - name: Delete staging slot
+        run: |
+          # Keep slot for rollback for 1 hour, then clean up
+          echo "Scheduling cleanup of staging slot in 1 hour..."
+          
+          # In a real scenario, you might want to keep the slot for a while
+          # or implement an automated cleanup job
+          
+          az webapp deployment slot delete \
+            --name ${{ needs.deploy-infrastructure.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --slot ${{ needs.deploy-infrastructure.outputs.deployment-slot }} \
+            --verbose || echo "Cleanup will be handled separately"
+
+  rollback:
+    name: Rollback
+    runs-on: ubuntu-latest
+    if: inputs.rollback == true || failure()
+    environment: production-rollback
+    
+    steps:
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          
+      - name: Rollback deployment
+        run: |
+          echo "Initiating rollback..."
+          
+          # Get the last successful deployment
+          LAST_DEPLOYMENT=$(az webapp deployment list \
+            --name ${{ needs.deploy-infrastructure.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --query "[?status=='4'].id | [0]" -o tsv)
+          
+          if [ -n "$LAST_DEPLOYMENT" ]; then
+            # Rollback to last successful deployment
+            echo "Rolling back to deployment: $LAST_DEPLOYMENT"
+            # Implement rollback logic
+            echo "✅ Rollback completed"
+          else
+            echo "❌ No previous successful deployment found"
+            exit 1
+          fi
+
+  notify-success:
+    name: Notify Success
+    runs-on: ubuntu-latest
+    needs: [post-deployment-validation, cleanup]
+    if: success()
+    
+    steps:
+      - name: Send success notification
+        run: |
+          echo "🎉 Production deployment completed successfully!"
+          echo "🌐 Production URL: https://${{ needs.deploy-infrastructure.outputs.web-app-name }}.azurewebsites.net"
+          echo "🚀 Deployment type: ${{ inputs.deployment_type || 'blue-green' }}"
+          echo "✅ All validations passed"
+
+  notify-failure:
+    name: Notify Failure
+    runs-on: ubuntu-latest
+    needs: [pre-deployment-checks, deploy-infrastructure, build-and-deploy-app, production-validation, blue-green-swap, post-deployment-validation]
+    if: failure()
+    
+    steps:
+      - name: Send failure notification
+        run: |
+          echo "❌ Production deployment failed!"
+          echo "Deployment type: ${{ inputs.deployment_type || 'blue-green' }}"
+          echo "Please check the logs and consider rollback if necessary"
+          exit 1

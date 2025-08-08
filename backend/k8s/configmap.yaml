@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: udo-config
+  labels:
+    app: udo-backend
+data:
+  # Azure Configuration
+  azure.cosmos.endpoint: "https://your-cosmos.documents.azure.com:443/"
+  azure.cosmos.database: "udo-design-manual"
+  azure.blob.account: "yourstorageaccount"
+  azure.blob.container: "documents"
+  azure.search.endpoint: "https://your-search.search.windows.net"
+  azure.search.index: "documents"
+  azure.keyvault.url: "https://your-keyvault.vault.azure.net/"
+  
+  # OpenAI Configuration
+  openai.model: "gpt-4-turbo-preview"
+  openai.embedding.model: "text-embedding-3-small"
+  openai.max.tokens: "4000"
+  openai.temperature: "0.7"
+  
+  # Application Configuration
+  cors.origins: "https://your-frontend-domain.com,https://admin.your-domain.com"
+  rate.limit.window: "900000"
+  rate.limit.max: "100"
+  
+  # Azure AD Configuration (if using SSO)
+  azure.ad.tenant.id: "your-tenant-id"
+  azure.ad.client.id: "your-client-id"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: udo-secrets
+  labels:
+    app: udo-backend
+type: Opaque
+data:
+  # Base64 encoded secrets
+  # Use: echo -n "your-secret" | base64
+  azure-cosmos-key: ""
+  azure-search-key: ""
+  openai-api-key: ""
+  jwt-secret: ""
+  jwt-refresh-secret: ""
+  azure-ad-client-secret: ""

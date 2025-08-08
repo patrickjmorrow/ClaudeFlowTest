@@ -1,0 +1,318 @@
+name: Deploy to Staging
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: 'Force deployment even if no changes'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  AZURE_RESOURCE_GROUP: 'rg-udo-assistant-staging'
+  AZURE_LOCATION: 'eastus2'
+  ENVIRONMENT: 'staging'
+  NODE_VERSION: '18'
+  DOCKER_BUILDKIT: 1
+
+jobs:
+  deploy-infrastructure:
+    name: Deploy Infrastructure
+    runs-on: ubuntu-latest
+    outputs:
+      web-app-name: ${{ steps.deploy.outputs.web-app-name }}
+      container-registry: ${{ steps.deploy.outputs.container-registry }}
+      key-vault-name: ${{ steps.deploy.outputs.key-vault-name }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          
+      - name: Setup Azure CLI
+        uses: azure/CLI@v1
+        with:
+          azcliversion: 2.53.0
+          
+      - name: Create Resource Group
+        run: |
+          az group create \
+            --name ${{ env.AZURE_RESOURCE_GROUP }} \
+            --location ${{ env.AZURE_LOCATION }}
+            
+      - name: Deploy Bicep Template
+        id: deploy
+        run: |
+          # Deploy infrastructure
+          DEPLOYMENT_NAME="udo-assistant-staging-$(date +%Y%m%d-%H%M%S)"
+          
+          az deployment group create \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --template-file deployment/bicep/main.bicep \
+            --parameters deployment/bicep/parameters/staging.bicepparam \
+            --name "$DEPLOYMENT_NAME" \
+            --verbose
+            
+          # Get outputs
+          WEB_APP_NAME=$(az deployment group show \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --name "$DEPLOYMENT_NAME" \
+            --query "properties.outputs.webAppName.value" -o tsv)
+            
+          CONTAINER_REGISTRY=$(az deployment group show \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --name "$DEPLOYMENT_NAME" \
+            --query "properties.outputs.containerRegistryName.value" -o tsv)
+            
+          KEY_VAULT_NAME=$(az deployment group show \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --name "$DEPLOYMENT_NAME" \
+            --query "properties.outputs.keyVaultName.value" -o tsv)
+            
+          echo "web-app-name=$WEB_APP_NAME" >> $GITHUB_OUTPUT
+          echo "container-registry=$CONTAINER_REGISTRY" >> $GITHUB_OUTPUT
+          echo "key-vault-name=$KEY_VAULT_NAME" >> $GITHUB_OUTPUT
+          
+      - name: Configure Key Vault Secrets
+        run: |
+          # Set OpenAI API Key if provided
+          if [ -n "${{ secrets.OPENAI_API_KEY }}" ]; then
+            az keyvault secret set \
+              --vault-name ${{ steps.deploy.outputs.key-vault-name }} \
+              --name "openai-api-key" \
+              --value "${{ secrets.OPENAI_API_KEY }}"
+          fi
+
+  build-and-deploy-app:
+    name: Build and Deploy Application
+    runs-on: ubuntu-latest
+    needs: deploy-infrastructure
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          
+      - name: Login to Container Registry
+        run: |
+          az acr login --name ${{ needs.deploy-infrastructure.outputs.container-registry }}
+          
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: |
+            ${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io/udo-assistant-backend:${{ github.sha }}
+            ${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io/udo-assistant-backend:staging-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          tags: |
+            ${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io/udo-assistant-frontend:${{ github.sha }}
+            ${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io/udo-assistant-frontend:staging-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          
+      - name: Deploy to App Service
+        run: |
+          # Update app service to use new container image
+          az webapp config container set \
+            --name ${{ needs.deploy-infrastructure.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --docker-custom-image-name "${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io/udo-assistant-backend:${{ github.sha }}" \
+            --docker-registry-server-url "https://${{ needs.deploy-infrastructure.outputs.container-registry }}.azurecr.io"
+            
+          # Restart app service
+          az webapp restart \
+            --name ${{ needs.deploy-infrastructure.outputs.web-app-name }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }}
+
+  deploy-database:
+    name: Deploy Database Schema
+    runs-on: ubuntu-latest
+    needs: [deploy-infrastructure, build-and-deploy-app]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          
+      - name: Install dependencies
+        working-directory: ./backend
+        run: npm ci
+        
+      - name: Run database migrations
+        working-directory: ./backend
+        run: npm run migrate
+        env:
+          NODE_ENV: staging
+          COSMOS_CONNECTION_STRING: ${{ secrets.COSMOS_CONNECTION_STRING_STAGING }}
+          
+      - name: Seed database
+        working-directory: ./backend
+        run: npm run seed
+        env:
+          NODE_ENV: staging
+          COSMOS_CONNECTION_STRING: ${{ secrets.COSMOS_CONNECTION_STRING_STAGING }}
+
+  health-check:
+    name: Health Check
+    runs-on: ubuntu-latest
+    needs: [deploy-database]
+    
+    steps:
+      - name: Wait for deployment
+        run: sleep 60
+        
+      - name: Health check
+        run: |
+          WEB_APP_NAME="${{ needs.deploy-infrastructure.outputs.web-app-name }}"
+          APP_URL="https://$WEB_APP_NAME.azurewebsites.net"
+          
+          # Health check
+          response=$(curl -s -o /dev/null -w "%{http_code}" "$APP_URL/health")
+          if [ "$response" -eq 200 ]; then
+            echo "✅ Health check passed"
+          else
+            echo "❌ Health check failed with status: $response"
+            exit 1
+          fi
+          
+          # Smoke tests
+          response=$(curl -s -o /dev/null -w "%{http_code}" "$APP_URL/api/v1/municipalities")
+          if [ "$response" -eq 200 ]; then
+            echo "✅ API smoke test passed"
+          else
+            echo "❌ API smoke test failed with status: $response"
+            exit 1
+          fi
+
+  run-tests:
+    name: Run Integration Tests
+    runs-on: ubuntu-latest
+    needs: [health-check]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          
+      - name: Install test dependencies
+        run: npm ci
+        
+      - name: Run integration tests
+        run: npm run test:integration:staging
+        env:
+          TEST_BASE_URL: https://${{ needs.deploy-infrastructure.outputs.web-app-name }}.azurewebsites.net
+          
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: integration-test-results-staging
+          path: test-results/
+
+  performance-test:
+    name: Performance Testing
+    runs-on: ubuntu-latest
+    needs: [run-tests]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Run performance tests
+        uses: grafana/k6-action@v0.3.1
+        with:
+          filename: tests/performance/load-test.js
+        env:
+          BASE_URL: https://${{ needs.deploy-infrastructure.outputs.web-app-name }}.azurewebsites.net
+          
+      - name: Upload performance results
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: performance-test-results-staging
+          path: performance-results/
+
+  security-test:
+    name: Security Testing
+    runs-on: ubuntu-latest
+    needs: [run-tests]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Run OWASP ZAP scan
+        uses: zaproxy/action-full-scan@v0.7.0
+        with:
+          target: https://${{ needs.deploy-infrastructure.outputs.web-app-name }}.azurewebsites.net
+          rules_file_name: '.zap/rules.tsv'
+          cmd_options: '-a'
+          
+      - name: Upload security scan results
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: security-scan-results-staging
+          path: report_html.html
+
+  notify-success:
+    name: Notify Success
+    runs-on: ubuntu-latest
+    needs: [performance-test, security-test]
+    if: success()
+    
+    steps:
+      - name: Send success notification
+        run: |
+          echo "🎉 Staging deployment completed successfully!"
+          echo "🌐 Application URL: https://${{ needs.deploy-infrastructure.outputs.web-app-name }}.azurewebsites.net"
+          echo "📊 All tests passed"
+          echo "🔒 Security scan completed"
+          echo "⚡ Performance test completed"
+
+  notify-failure:
+    name: Notify Failure
+    runs-on: ubuntu-latest
+    needs: [deploy-infrastructure, build-and-deploy-app, deploy-database, health-check, run-tests, performance-test, security-test]
+    if: failure()
+    
+    steps:
+      - name: Send failure notification
+        run: |
+          echo "❌ Staging deployment failed!"
+          echo "Please check the logs for details"
+          exit 1
